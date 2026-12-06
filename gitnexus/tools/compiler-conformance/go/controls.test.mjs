@@ -271,6 +271,43 @@ test('distinguishes array lengths and nested anonymous structs/interfaces with i
   assert.equal(pairs.has('c/c.go#5:5->a/a.go#5:5'), false);
 });
 
+test('canonicalizes single- and multi-arg generic external types without cross-package conflation', (t) => {
+  const dir = makeTempProject({
+    'go.mod': 'module example.com/extgen\n\ngo 1.21\n',
+    'a/a.go': [
+      'package a',
+      'import "example.com/vendor-a/api"',
+      'type BoxIface interface { Load(b api.Box[int]) api.Pair[string, api.Opts] }',
+      '',
+    ].join('\n'),
+    'b/b.go': [
+      'package b',
+      'import "example.com/vendor-a/api"',
+      'type SamePkg struct{}',
+      'func (x *SamePkg) Load(b api.Box[int]) api.Pair[string, api.Opts] { return nil }',
+      'type DiffTypeArg struct{}',
+      'func (x *DiffTypeArg) Load(b api.Box[string]) api.Pair[string, api.Opts] { return nil }',
+      '',
+    ].join('\n'),
+    'c/c.go': [
+      'package c',
+      'import "example.com/vendor-b/api"',
+      'type OtherPkg struct{}',
+      'func (x *OtherPkg) Load(b api.Box[int]) api.Pair[string, api.Opts] { return nil }',
+      '',
+    ].join('\n'),
+  });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const report = runGoOracle(dir);
+  const pairs = new Set(
+    report.heritage.filter((h) => h.kind === 'IMPLEMENTS').map((h) => `${h.from}->${h.to}`),
+  );
+  assert.equal(pairs.has('b/b.go#3:5->a/a.go#3:5'), true);
+  assert.equal(pairs.has('b/b.go#5:5->a/a.go#3:5'), false);
+  assert.equal(pairs.has('c/c.go#3:5->a/a.go#3:5'), false);
+});
+
 test('maps generic calls/methods via Origin and records write vs read field accesses', (t) => {
   const dir = makeTempProject({
     'go.mod': 'module example.com/gen\n\ngo 1.21\n',

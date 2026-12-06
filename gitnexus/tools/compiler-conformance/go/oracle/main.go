@@ -2002,52 +2002,113 @@ func canonicalArrayLength(info *types.Info, lenExpr ast.Expr) (string, bool) {
 	return "", false
 }
 
-func (w *workspace) canonicalTypeExpr(info *types.Info, imports map[string]string, hasUnresolvedDot bool, expr ast.Expr) (string, bool) {
+type invalidSigCtx struct {
+	info             *types.Info
+	lookupScope      *types.Scope
+	imports          map[string]string
+	hasUnresolvedDot bool
+}
+
+func (w *workspace) canonicalIndexExpr(
+	ctx invalidSigCtx,
+	base ast.Expr,
+	indices []ast.Expr,
+) (string, bool) {
+	if len(indices) == 0 {
+		return "", false
+	}
+	baseStr, ok := w.canonicalTypeExpr(ctx, base)
+	if !ok {
+		return "", false
+	}
+	args := make([]string, 0, len(indices))
+	for _, idx := range indices {
+		argStr, argOk := w.canonicalTypeExpr(ctx, idx)
+		if !argOk {
+			return "", false
+		}
+		args = append(args, argStr)
+	}
+	return baseStr + "[" + strings.Join(args, ", ") + "]", true
+}
+
+func canonicalTypeNameObj(obj types.Object) (string, bool) {
+	tn, ok := obj.(*types.TypeName)
+	if !ok || typeContainsInvalid(tn.Type()) {
+		return "", false
+	}
+	if tn.Pkg() == nil {
+		// Predeclared universe type (int, string, error, any, etc.).
+		return tn.Name(), true
+	}
+	if tn.Parent() != tn.Pkg().Scope() {
+		return "", false
+	}
+	return tn.Pkg().Path() + "." + tn.Name(), true
+}
+
+func resolvedIdentTypeName(ctx invalidSigCtx, id *ast.Ident) (string, bool) {
+	obj := ctx.info.Uses[id]
+	if obj == nil && !ctx.hasUnresolvedDot && ctx.lookupScope != nil {
+		// When an outer generic base is invalid (e.g. api.Box[int]), go/types may skip
+		// recording Uses for its arguments; look up lexically so builtins and local types still resolve.
+		_, obj = ctx.lookupScope.LookupParent(id.Name, id.Pos())
+	}
+	return canonicalTypeNameObj(obj)
+}
+
+func (w *workspace) canonicalTypeExpr(ctx invalidSigCtx, expr ast.Expr) (string, bool) {
 	if expr == nil {
 		return "", false
 	}
-	if tv, ok := info.Types[expr]; ok && tv.Type != nil && !typeContainsInvalid(tv.Type) {
+	if tv, ok := ctx.info.Types[expr]; ok && tv.Type != nil && !typeContainsInvalid(tv.Type) {
 		return types.TypeString(tv.Type, nil), true
 	}
 	switch e := expr.(type) {
 	case *ast.StarExpr:
-		inner, ok := w.canonicalTypeExpr(info, imports, hasUnresolvedDot, e.X)
+		inner, ok := w.canonicalTypeExpr(ctx, e.X)
 		return "*" + inner, ok
 	case *ast.ArrayType:
-		length, lenOk := canonicalArrayLength(info, e.Len)
+		length, lenOk := canonicalArrayLength(ctx.info, e.Len)
 		if !lenOk {
 			return "", false
 		}
-		inner, ok := w.canonicalTypeExpr(info, imports, hasUnresolvedDot, e.Elt)
+		inner, ok := w.canonicalTypeExpr(ctx, e.Elt)
 		return "[" + length + "]" + inner, ok
 	case *ast.Ellipsis:
-		inner, ok := w.canonicalTypeExpr(info, imports, hasUnresolvedDot, e.Elt)
+		inner, ok := w.canonicalTypeExpr(ctx, e.Elt)
 		return "..." + inner, ok
 	case *ast.MapType:
-		k, ok1 := w.canonicalTypeExpr(info, imports, hasUnresolvedDot, e.Key)
-		v, ok2 := w.canonicalTypeExpr(info, imports, hasUnresolvedDot, e.Value)
+		k, ok1 := w.canonicalTypeExpr(ctx, e.Key)
+		v, ok2 := w.canonicalTypeExpr(ctx, e.Value)
 		return "map[" + k + "]" + v, ok1 && ok2
 	case *ast.ChanType:
-		inner, ok := w.canonicalTypeExpr(info, imports, hasUnresolvedDot, e.Value)
+		inner, ok := w.canonicalTypeExpr(ctx, e.Value)
 		return fmt.Sprintf("chan(%d)%s", e.Dir, inner), ok
 	case *ast.ParenExpr:
-		return w.canonicalTypeExpr(info, imports, hasUnresolvedDot, e.X)
+		return w.canonicalTypeExpr(ctx, e.X)
+	case *ast.IndexExpr:
+		return w.canonicalIndexExpr(ctx, e.X, []ast.Expr{e.Index})
+	case *ast.IndexListExpr:
+		return w.canonicalIndexExpr(ctx, e.X, e.Indices)
 	case *ast.SelectorExpr:
-		if hasUnresolvedDot {
+		if pkgType, resolved := canonicalTypeNameObj(ctx.info.Uses[e.Sel]); resolved {
+			return pkgType, true
+		}
+		if ctx.hasUnresolvedDot {
 			return "", false
 		}
 		pkgIdent, ok := ast.Unparen(e.X).(*ast.Ident)
 		if !ok {
 			return "", false
 		}
-		impPath, found := imports[pkgIdent.Name]
+		impPath, found := ctx.imports[pkgIdent.Name]
 		if !found {
 			return "", false
 		}
 		return impPath + "." + e.Sel.Name, true
 	case *ast.Ident:
-		// An unresolved bare identifier cannot be safely equated across packages/files
-		return "", false
+		return resolvedIdentTypeName(ctx, e)
 	}
 	return "", false
 }
@@ -2085,15 +2146,13 @@ func (w *workspace) appendFieldListSignature(
 	sig []string,
 	prefix string,
 	fl *ast.FieldList,
-	info *types.Info,
-	imports map[string]string,
-	hasUnresolvedDot bool,
+	ctx invalidSigCtx,
 ) ([]string, bool) {
 	if fl == nil {
 		return sig, true
 	}
 	for _, f := range fl.List {
-		ts, ok := w.canonicalTypeExpr(info, imports, hasUnresolvedDot, f.Type)
+		ts, ok := w.canonicalTypeExpr(ctx, f.Type)
 		if !ok {
 			return nil, false
 		}
@@ -2114,11 +2173,24 @@ func (w *workspace) canonicalInvalidSignature(pos token.Pos) ([]string, bool) {
 		return nil, false
 	}
 	imports, hasUnresolvedDot := w.collectFileImportAliases(fi.file)
-	sig, ok := w.appendFieldListSignature(nil, "P:", fi.ftype.Params, fi.unit.info, imports, hasUnresolvedDot)
+	lookupScope := fi.unit.info.Scopes[fi.ftype]
+	if lookupScope == nil {
+		lookupScope = fi.unit.info.Scopes[fi.file]
+	}
+	if lookupScope == nil && fi.unit.pkg != nil {
+		lookupScope = fi.unit.pkg.Scope()
+	}
+	ctx := invalidSigCtx{
+		info:             fi.unit.info,
+		lookupScope:      lookupScope,
+		imports:          imports,
+		hasUnresolvedDot: hasUnresolvedDot,
+	}
+	sig, ok := w.appendFieldListSignature(nil, "P:", fi.ftype.Params, ctx)
 	if !ok {
 		return nil, false
 	}
-	return w.appendFieldListSignature(sig, "R:", fi.ftype.Results, fi.unit.info, imports, hasUnresolvedDot)
+	return w.appendFieldListSignature(sig, "R:", fi.ftype.Results, ctx)
 }
 
 func signaturesMatch(a, b []string) bool {
