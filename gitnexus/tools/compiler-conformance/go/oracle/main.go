@@ -1870,24 +1870,56 @@ func resolveCallTarget(info *types.Info, call *ast.CallExpr) *types.Func {
 	return nil
 }
 
-func tupleContainsInvalid(tuple *types.Tuple) bool {
+func tupleContainsInvalidSeen(tuple *types.Tuple, seen map[types.Type]bool) bool {
 	if tuple == nil {
 		return false
 	}
 	for i := 0; i < tuple.Len(); i++ {
-		if typeContainsInvalid(tuple.At(i).Type()) {
+		if typeContainsInvalidSeen(tuple.At(i).Type(), seen) {
 			return true
 		}
 	}
 	return false
 }
 
-func typeArgsContainInvalid(args *types.TypeList) bool {
+func typeArgsContainInvalidSeen(args *types.TypeList, seen map[types.Type]bool) bool {
 	if args == nil {
 		return false
 	}
 	for i := 0; i < args.Len(); i++ {
-		if typeContainsInvalid(args.At(i)) {
+		if typeContainsInvalidSeen(args.At(i), seen) {
+			return true
+		}
+	}
+	return false
+}
+
+func structFieldsContainInvalidSeen(st *types.Struct, seen map[types.Type]bool) bool {
+	for i := 0; i < st.NumFields(); i++ {
+		if typeContainsInvalidSeen(st.Field(i).Type(), seen) {
+			return true
+		}
+	}
+	return false
+}
+
+func interfaceContainsInvalidSeen(iface *types.Interface, seen map[types.Type]bool) bool {
+	for i := 0; i < iface.NumEmbeddeds(); i++ {
+		if typeContainsInvalidSeen(iface.EmbeddedType(i), seen) {
+			return true
+		}
+	}
+	for i := 0; i < iface.NumExplicitMethods(); i++ {
+		if typeContainsInvalidSeen(iface.ExplicitMethod(i).Type(), seen) {
+			return true
+		}
+	}
+	return false
+}
+
+func unionContainsInvalidSeen(u *types.Union, seen map[types.Type]bool) bool {
+	for i := 0; i < u.Len(); i++ {
+		if typeContainsInvalidSeen(u.Term(i).Type(), seen) {
 			return true
 		}
 	}
@@ -1895,28 +1927,44 @@ func typeArgsContainInvalid(args *types.TypeList) bool {
 }
 
 func typeContainsInvalid(t types.Type) bool {
+	return typeContainsInvalidSeen(t, map[types.Type]bool{})
+}
+
+func typeContainsInvalidSeen(t types.Type, seen map[types.Type]bool) bool {
 	if t == nil {
 		return true
 	}
+	if seen[t] {
+		return false
+	}
+	seen[t] = true
 	switch v := t.(type) {
 	case *types.Basic:
 		return v.Kind() == types.Invalid
+	case *types.Alias:
+		return typeArgsContainInvalidSeen(v.TypeArgs(), seen) || typeContainsInvalidSeen(types.Unalias(v), seen)
 	case *types.Pointer:
-		return typeContainsInvalid(v.Elem())
+		return typeContainsInvalidSeen(v.Elem(), seen)
 	case *types.Slice:
-		return typeContainsInvalid(v.Elem())
+		return typeContainsInvalidSeen(v.Elem(), seen)
 	case *types.Array:
-		return typeContainsInvalid(v.Elem())
+		return typeContainsInvalidSeen(v.Elem(), seen)
 	case *types.Map:
-		return typeContainsInvalid(v.Key()) || typeContainsInvalid(v.Elem())
+		return typeContainsInvalidSeen(v.Key(), seen) || typeContainsInvalidSeen(v.Elem(), seen)
 	case *types.Chan:
-		return typeContainsInvalid(v.Elem())
+		return typeContainsInvalidSeen(v.Elem(), seen)
 	case *types.Signature:
-		return tupleContainsInvalid(v.Params()) || tupleContainsInvalid(v.Results())
+		return tupleContainsInvalidSeen(v.Params(), seen) || tupleContainsInvalidSeen(v.Results(), seen)
 	case *types.Tuple:
-		return tupleContainsInvalid(v)
+		return tupleContainsInvalidSeen(v, seen)
 	case *types.Named:
-		return typeArgsContainInvalid(v.TypeArgs())
+		return typeArgsContainInvalidSeen(v.TypeArgs(), seen)
+	case *types.Struct:
+		return structFieldsContainInvalidSeen(v, seen)
+	case *types.Interface:
+		return interfaceContainsInvalidSeen(v, seen)
+	case *types.Union:
+		return unionContainsInvalidSeen(v, seen)
 	}
 	return false
 }
@@ -1944,6 +1992,16 @@ func goImportLocalQualifier(rawPath string) string {
 	return last
 }
 
+func canonicalArrayLength(info *types.Info, lenExpr ast.Expr) (string, bool) {
+	if lenExpr == nil {
+		return "", true
+	}
+	if tv, ok := info.Types[lenExpr]; ok && tv.Value != nil {
+		return tv.Value.ExactString(), true
+	}
+	return "", false
+}
+
 func (w *workspace) canonicalTypeExpr(info *types.Info, imports map[string]string, hasUnresolvedDot bool, expr ast.Expr) (string, bool) {
 	if expr == nil {
 		return "", false
@@ -1956,11 +2014,12 @@ func (w *workspace) canonicalTypeExpr(info *types.Info, imports map[string]strin
 		inner, ok := w.canonicalTypeExpr(info, imports, hasUnresolvedDot, e.X)
 		return "*" + inner, ok
 	case *ast.ArrayType:
-		inner, ok := w.canonicalTypeExpr(info, imports, hasUnresolvedDot, e.Elt)
-		if e.Len == nil {
-			return "[]" + inner, ok
+		length, lenOk := canonicalArrayLength(info, e.Len)
+		if !lenOk {
+			return "", false
 		}
-		return "[...]" + inner, ok
+		inner, ok := w.canonicalTypeExpr(info, imports, hasUnresolvedDot, e.Elt)
+		return "[" + length + "]" + inner, ok
 	case *ast.Ellipsis:
 		inner, ok := w.canonicalTypeExpr(info, imports, hasUnresolvedDot, e.Elt)
 		return "..." + inner, ok

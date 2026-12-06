@@ -229,6 +229,48 @@ test('prevents invalid-type conflation across distinct unresolved external packa
   assert.equal(pairs.has('c/c.go#3:5->a/a.go#3:5'), true);
 });
 
+test('distinguishes array lengths and nested anonymous structs/interfaces with invalid external types', (t) => {
+  const dir = makeTempProject({
+    'go.mod': 'module example.com/extnested\n\ngo 1.21\n',
+    'a/a.go': [
+      'package a',
+      'import "example.com/vendor-a/cfg"',
+      'type ArrIface interface { Apply(xs [2]cfg.Opts) error }',
+      'type StructIface interface { Configure(c struct{ Opts cfg.Opts }) error }',
+      'type IfaceIface interface { Wrap(w interface{ Run(cfg.Opts) }) error }',
+      '',
+    ].join('\n'),
+    'b/b.go': [
+      'package b',
+      'import "example.com/vendor-a/cfg"',
+      'type SameArr struct{}',
+      'func (x *SameArr) Apply(xs [2]cfg.Opts) error { return nil }',
+      'type DiffArr struct{}',
+      'func (x *DiffArr) Apply(xs [3]cfg.Opts) error { return nil }',
+      '',
+    ].join('\n'),
+    'c/c.go': [
+      'package c',
+      'import "example.com/vendor-b/cfg"',
+      'type OtherStruct struct{}',
+      'func (x *OtherStruct) Configure(c struct{ Opts cfg.Opts }) error { return nil }',
+      'type OtherIface struct{}',
+      'func (x *OtherIface) Wrap(w interface{ Run(cfg.Opts) }) error { return nil }',
+      '',
+    ].join('\n'),
+  });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const report = runGoOracle(dir);
+  const pairs = new Set(
+    report.heritage.filter((h) => h.kind === 'IMPLEMENTS').map((h) => `${h.from}->${h.to}`),
+  );
+  assert.equal(pairs.has('b/b.go#3:5->a/a.go#3:5'), true);
+  assert.equal(pairs.has('b/b.go#5:5->a/a.go#3:5'), false);
+  assert.equal(pairs.has('c/c.go#3:5->a/a.go#4:5'), false);
+  assert.equal(pairs.has('c/c.go#5:5->a/a.go#5:5'), false);
+});
+
 test('maps generic calls/methods via Origin and records write vs read field accesses', (t) => {
   const dir = makeTempProject({
     'go.mod': 'module example.com/gen\n\ngo 1.21\n',
