@@ -101,6 +101,7 @@ export const goScopeResolver: ScopeResolver = {
 
   fieldFallbackOnMethodLookup: false,
   hoistTypeBindingsToModule: true,
+  hoistedTypeBindingsRequireOwner: true,
   propagatesReturnTypesAcrossImports: true,
   allowGlobalFreeCallFallback: true,
   isGlobalNameFallbackPlausible: goIsGlobalNameFallbackPlausible,

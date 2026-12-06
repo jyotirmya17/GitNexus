@@ -2752,3 +2752,25 @@ describe('Go interface dispatch from a decorator (#2836)', () => {
     expect(selfLoops().filter((e) => e.rel.reason === 'interface-dispatch')).toEqual([]);
   });
 });
+
+describe('Go promoted field shadowed by package-level declaration', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.resolve(FIXTURES, '..', 'compiler-conformance', 'go-promoted-field-shadow'),
+      () => {},
+    );
+  }, 60000);
+
+  it.each(['use', 'useDirect', 'useVarShort', 'useVarSpec', 'useVarDirect'])(
+    'binds %s Who() call to promoted A.Who and never package-level B.Who',
+    (caller) => {
+      const whoCalls = getRelationships(result, 'CALLS').filter(
+        (e) => e.source === caller && e.target === 'Who',
+      );
+      expect(whoCalls.length).toBe(1);
+      expect(owningTypeName(result, whoCalls[0].rel.targetId)).toBe('A');
+    },
+  );
+});
